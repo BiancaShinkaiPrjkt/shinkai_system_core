@@ -17,6 +17,9 @@
 #ifndef HEALTHD_BATTERYMONITOR_H
 #define HEALTHD_BATTERYMONITOR_H
 
+#include <time.h>
+
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -103,6 +106,8 @@ class BatteryMonitor {
   private:
     struct healthd_config *mHealthdConfig;
     std::unordered_set<std::string> mChargerNames;
+    std::chrono::steady_clock::time_point mLastPowerSupplyScan;
+    timespec mPowerSupplyDirMtime{};
     bool mBatteryDevicePresent;
     int mBatteryFixedCapacity;
     int mBatteryFixedTemperature;
@@ -114,6 +119,9 @@ class BatteryMonitor {
 
     static constexpr std::chrono::seconds kMaximumLevelStaleness = std::chrono::seconds(70);
 
+    static constexpr auto kPowerSupplyScanInterval = std::chrono::seconds(5);
+
+    void scanPowerSupplies(bool rescanBatteryPaths = true);
     void initWithBatteryDevice(const char* const name);
 };
 

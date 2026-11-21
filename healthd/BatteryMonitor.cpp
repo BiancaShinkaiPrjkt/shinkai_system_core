@@ -26,6 +26,7 @@
 #include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -435,6 +436,15 @@ static BatteryHealthData* ensureBatteryHealthData(HealthInfo* info) {
 }
 
 void BatteryMonitor::updateValues(void) {
+    // Rescan on topology changes, with a periodic fallback for drivers that change type.
+    struct stat supplyDir;
+    const bool topologyChanged = stat(POWER_SUPPLY_SYSFS_PATH, &supplyDir) == 0 &&
+            (supplyDir.st_mtim.tv_sec != mPowerSupplyDirMtime.tv_sec ||
+             supplyDir.st_mtim.tv_nsec != mPowerSupplyDirMtime.tv_nsec);
+    if (topologyChanged ||
+        std::chrono::steady_clock::now() - mLastPowerSupplyScan >= kPowerSupplyScanInterval) {
+        scanPowerSupplies(topologyChanged || !mBatteryDevicePresent);
+    }
     initHealthInfo(mHealthInfo.get());
 
     if (!mHealthdConfig->batteryPresentPath.empty())
@@ -558,33 +568,7 @@ void BatteryMonitor::updateValues(void) {
         ensureBatteryHealthData(mHealthInfo.get())->batteryVoltageMinDesignUv = *res;
     }
 
-    double MaxPower = 0;
-    String8 path;
-
-    // Rescan for the available charger types
-    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(POWER_SUPPLY_SYSFS_PATH), closedir);
-    if (dir == NULL) {
-        KLOG_ERROR(LOG_TAG, "Could not open %s\n", POWER_SUPPLY_SYSFS_PATH);
-    } else {
-        struct dirent* entry;
-
-        while ((entry = readdir(dir.get()))) {
-            const char* name = entry->d_name;
-
-            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-
-            const PowerSupplyType ty = readPowerSupplyType(path, name);
-
-            // Handle device if it's a charger, otherwise do nothing.
-            updateChargerPresence(name, ty);
-
-            // If it's a battery, get whatever battery information is available
-            // from it.
-            if (ty == ANDROID_POWER_SUPPLY_TYPE_BATTERY) {
-                initWithBatteryDevice(name);
-            }
-        }
-    }
+    double maxPower = 0;
 
     for (const auto& chargerName : mChargerNames) {
         String8 path;
@@ -605,24 +589,45 @@ void BatteryMonitor::updateValues(void) {
                     break;
                 default:
                     KLOG_WARNING(LOG_TAG, "%s: Unknown power supply type\n", chargerName.c_str());
+                    continue;
             }
 
-            int ChargingCurrent =
-                  (access(SYSFS_BATTERY_CURRENT, R_OK) == 0)
-                          ? abs(tryGetIntField(String8(SYSFS_BATTERY_CURRENT)).value_or(0))
-                          : 0;
+            path.clear();
+            path.appendFormat("%s/%s/current_max", POWER_SUPPLY_SYSFS_PATH, chargerName.c_str());
+            auto current = tryGetIntField(path);
+            if (!current.ok() || *current <= 0) {
+                const String8& batteryCurrentPath = !mHealthdConfig->batteryCurrentNowPath.empty()
+                        ? mHealthdConfig->batteryCurrentNowPath
+                        : String8(SYSFS_BATTERY_CURRENT);
+                current = tryGetIntField(batteryCurrentPath);
+            }
+            const int chargingCurrent = abs(current.value_or(0));
 
-            int ChargingVoltage =
-                   (access(SYSFS_BATTERY_VOLTAGE, R_OK) == 0)
-                           ? tryGetIntField(String8(SYSFS_BATTERY_VOLTAGE)).value_or(0)
-                           : DEFAULT_VBUS_VOLTAGE;
+            path.clear();
+            path.appendFormat("%s/%s/voltage_max", POWER_SUPPLY_SYSFS_PATH, chargerName.c_str());
+            auto voltage = tryGetIntField(path);
+            if (!voltage.ok() || *voltage <= 0) {
+                path.clear();
+                path.appendFormat("%s/%s/voltage_max_design", POWER_SUPPLY_SYSFS_PATH,
+                                  chargerName.c_str());
+                voltage = tryGetIntField(path);
+            }
+            if (!voltage.ok() || *voltage <= 0) {
+                const String8& batteryVoltagePath = !mHealthdConfig->batteryVoltagePath.empty()
+                        ? mHealthdConfig->batteryVoltagePath
+                        : String8(SYSFS_BATTERY_VOLTAGE);
+                voltage = tryGetIntField(batteryVoltagePath);
+            }
+            const int chargingVoltage =
+                    (voltage.ok() && *voltage > 0) ? *voltage : DEFAULT_VBUS_VOLTAGE;
 
             double power =
-                    ((double)ChargingCurrent / MILLION) * ((double)ChargingVoltage / MILLION);
-            if (MaxPower < power) {
-                mHealthInfo->maxChargingCurrentMicroamps = ChargingCurrent;
-                mHealthInfo->maxChargingVoltageMicrovolts = ChargingVoltage;
-                MaxPower = power;
+                    (static_cast<double>(chargingCurrent) / MILLION) *
+                    (static_cast<double>(chargingVoltage) / MILLION);
+            if (maxPower < power) {
+                mHealthInfo->maxChargingCurrentMicroamps = chargingCurrent;
+                mHealthInfo->maxChargingVoltageMicrovolts = chargingVoltage;
+                maxPower = power;
             }
         }
     }
@@ -1089,16 +1094,18 @@ void BatteryMonitor::initWithBatteryDevice(const char* const name) {
     }
 }
 
-void BatteryMonitor::init(struct healthd_config* hc) {
+void BatteryMonitor::scanPowerSupplies(bool rescanBatteryPaths) {
+    mLastPowerSupplyScan = std::chrono::steady_clock::now();
     String8 path;
-    char pval[PROPERTY_VALUE_MAX];
-
-    mHealthdConfig = hc;
-    mHealthdConfig->devstatusPath = mDevPath;
     std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(POWER_SUPPLY_SYSFS_PATH), closedir);
     if (dir == NULL) {
         KLOG_ERROR(LOG_TAG, "Could not open %s\n", POWER_SUPPLY_SYSFS_PATH);
     } else {
+        struct stat supplyDir;
+        if (fstat(dirfd(dir.get()), &supplyDir) == 0) {
+            mPowerSupplyDirMtime = supplyDir.st_mtim;
+        }
+        std::unordered_set<std::string> present;
         struct dirent* entry;
 
         while ((entry = readdir(dir.get()))) {
@@ -1106,6 +1113,7 @@ void BatteryMonitor::init(struct healthd_config* hc) {
 
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
 
+            present.emplace(name);
             const PowerSupplyType ty = readPowerSupplyType(path, name);
 
             // Handle device if it's a charger, otherwise do nothing.
@@ -1113,11 +1121,27 @@ void BatteryMonitor::init(struct healthd_config* hc) {
 
             // If it's a battery, get whatever battery information is available
             // from it.
-            if (ty == ANDROID_POWER_SUPPLY_TYPE_BATTERY) {
+            if (ty == ANDROID_POWER_SUPPLY_TYPE_BATTERY &&
+                (rescanBatteryPaths || !mBatteryDevicePresent)) {
                 initWithBatteryDevice(name);
             }
         }
+        for (auto it = mChargerNames.begin(); it != mChargerNames.end();) {
+            if (present.count(*it) == 0) {
+                it = mChargerNames.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
+}
+
+void BatteryMonitor::init(struct healthd_config* hc) {
+    char pval[PROPERTY_VALUE_MAX];
+
+    mHealthdConfig = hc;
+    mHealthdConfig->devstatusPath = mDevPath;
+    scanPowerSupplies();
 
     // Typically the case for devices which do not have a battery and
     // and are always plugged into AC mains.
@@ -1216,9 +1240,14 @@ void BatteryMonitor::updateChargerPresence(const char* const name,
             break;
 
         case ANDROID_POWER_SUPPLY_TYPE_UNKNOWN:
-            // TYPE_UNKNOWN means either an unrecognized type or the file doesn't exist.
-            // In either case, this is definitely not a valid charger if it previously was.
-            if (mChargerNames.erase(name) > 0) {
+            // Some USB power supply drivers report "Unknown" while unplugged and switch to a
+            // concrete charger type when online. Keep tracking the supply while its "online"
+            // node exists so plug-in events are observed immediately without a full rescan.
+            path.clear();
+            path.appendFormat("%s/%s/online", POWER_SUPPLY_SYSFS_PATH, name);
+            if (access(path.c_str(), R_OK) == 0) {
+                mChargerNames.insert(name);
+            } else if (mChargerNames.erase(name) > 0) {
                 KLOG_INFO(LOG_TAG, "Charger device %s is gone", name);
             }
             break;

@@ -406,7 +406,7 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
         if (pi != nullptr) {
             // ro.* properties are actually "write-once", unless the system decides to
             if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
-                    !StartsWith(name, "ro.boot.vbmeta.")) {
+                    name != "ro.boot.vbmeta.digest") {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
@@ -506,20 +506,6 @@ bool CheckControlPropertyPerms(const std::string& name, const std::string& value
     return CheckMacPerms(control_string_full, target_context_full, source_context.c_str(), cr);
 }
 
-static bool is_exempt(const std::string& name, const std::string& source_context) {
-    static const std::vector<std::string> exemption_list = {
-        "persist.sys.",
-        "logpersistd",
-        "ro.boot.vbmeta.",
-    };
-
-    return std::any_of(exemption_list.begin(), exemption_list.end(),
-        [&](const std::string& exempt) {
-            return name.find(exempt) != std::string::npos ||
-                   source_context.find(exempt) != std::string::npos;
-        });
-}
-
 // This returns one of the enum of PROP_SUCCESS or PROP_ERROR*.
 uint32_t CheckPermissions(const std::string& name, const std::string& value,
                           const std::string& source_context, const ucred& cr, std::string* error) {
@@ -542,7 +528,11 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
     const char* type = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, &type);
 
-    if (!is_exempt(name, source_context) && !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
+    const bool allow_vbmeta_digest_override =
+            (name == "ro.boot.vbmeta.digest" && cr.uid == AID_SYSTEM &&
+             source_context == "u:r:system_server:s0");
+    if (!allow_vbmeta_digest_override &&
+        !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
         // Info about contexts are available also in the selinux denials in the kernel message,
         // but they may be suppressed by the ratelimiter, in which case this log from init can be
         // helpful.
@@ -878,9 +868,12 @@ static void LoadPropertiesFromSecondStageRes(std::map<std::string, std::string>*
 // on runtime.
 static void update_sys_usb_config() {
     // emulators don't have USB, they enable adb another way.
-    const char* DEBUG_PROP = "persist.sys.shinkai_debug_enabled";
-    std::string debug_value = GetProperty(DEBUG_PROP, "0");
-    bool debug_enabled = debug_value == "1";
+    bool debug_enabled = false;
+    if (ALLOW_LOCAL_PROP_OVERRIDE) {
+        const char* DEBUG_PROP = "persist.sys.shinkai_debug_enabled";
+        std::string debug_value = GetProperty(DEBUG_PROP, "0");
+        debug_enabled = debug_value == "1";
+    }
 
     const bool add_adb_func = android::base::GetBoolProperty("ro.debuggable", false) &&
                               android::base::GetBoolProperty("ro.adb.has_usb", true);
@@ -1186,10 +1179,41 @@ static std::string GetVbmetaSize() {
         return "";
     }
 
+    uint8_t header[256];
+    ssize_t n = TEMP_FAILURE_RETRY(read(fd, header, sizeof(header)));
+    if (n >= 28 && memcmp(header, "AVB0", 4) == 0) {
+        auto read_be64 = [](const uint8_t* p) -> uint64_t {
+            uint64_t val = 0;
+            for (int i = 0; i < 8; ++i) {
+                val = (val << 8) | p[i];
+            }
+            return val;
+        };
+        uint64_t auth = read_be64(header + 12);
+        uint64_t aux = read_be64(header + 20);
+        constexpr uint64_t kVbmetaHeaderSize = sizeof(header);
+        constexpr uint64_t kMaxVbmetaSize = 1048576;
+        if (auth <= kMaxVbmetaSize - kVbmetaHeaderSize &&
+            aux <= kMaxVbmetaSize - kVbmetaHeaderSize - auth) {
+            uint64_t size = kVbmetaHeaderSize + auth + aux;
+            if (size >= 256 && size <= kMaxVbmetaSize) {
+                close(fd);
+                return std::to_string(size);
+            }
+        }
+        LOG(WARNING) << "GetVbmetaSize: Invalid AVB0 header sizes in " << path
+                     << " (auth=" << auth << ", aux=" << aux << "), falling back";
+    } else {
+        LOG(WARNING) << "GetVbmetaSize: Missing AVB0 magic in " << path << " (n=" << n
+                     << "), falling back";
+    }
+
     uint64_t size = 0;
     if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
         off_t seek_size = lseek(fd, 0, SEEK_END);
         if (seek_size < 0) {
+            LOG(ERROR) << "GetVbmetaSize: Failed to determine size of " << path << ": "
+                       << strerror(errno);
             close(fd);
             return "";
         }
@@ -1236,7 +1260,6 @@ static void SetSafetyNetProps() {
         {"vendor.boot.verifiedbootstate", "green"},
         {"oplusboot.verifiedbootstate", "green"},
         {"ro.oem_unlock_supported", "0"},
-        {"ro.crypto.state", "encrypted"},
         {"ro.is_ever_orange", "0"},
         {"ro.secureboot.devicelock", "1"},
         {"ro.secureboot.lockstate", "locked"},
@@ -1299,6 +1322,8 @@ void LoadVbMetaOverrides() {
 }
 
 void LoadDebugProperties() {
+    if (!ALLOW_LOCAL_PROP_OVERRIDE) return;
+
     const char* DEBUG_PROP = "persist.sys.shinkai_debug_enabled";
     std::string error;
     uint32_t res;
@@ -1706,15 +1731,16 @@ static void HandleInitSocket() {
                 InitPropertySet(prop_name, prop_value);
             }
 
+            weaken_prop_override_security = true;
+            LoadDebugProperties();
+            LoadVbMetaOverrides();
+            weaken_prop_override_security = false;
+
             // Apply debug ramdisk special settings after persistent properties are loaded.
             if (android::base::GetBoolProperty("ro.force.debuggable", false)) {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
-            weaken_prop_override_security = true;
-            LoadDebugProperties();
-            LoadVbMetaOverrides();
-            weaken_prop_override_security = false;
 
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
